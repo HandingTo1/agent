@@ -402,10 +402,7 @@ async fn session(
         .trim_end_matches(']')
         .to_owned();
     let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("wss") { 443 } else { 80 });
-    // Collected before dialing, as the v4 it reports decides which family is
-    // tried first.
     let mut facts = collector.facts();
-    let behind_nat = facts.ipv4.parse().is_ok_and(|ip| !collect::is_public(ip));
     let connect = async {
         let (stream, peer_label) = match proxy {
             Some(proxy_cfg) => {
@@ -413,7 +410,7 @@ async fn session(
                 (stream, format!("{host}:{port} via {}", proxy_cfg.display_safe()))
             }
             None => {
-                let stream = dial(&host, port, behind_nat).await?;
+                let stream = dial(&host, port).await?;
                 let peer = stream.peer_addr()?;
                 (stream, peer.to_string())
             }
@@ -616,20 +613,17 @@ async fn echo_once(url: &str, token: &str, host: &str, port: u16, v6: bool) -> R
     }
 }
 
-/// Opens the TCP connection to the hub, trying its addresses in turn.
+/// Opens the TCP connection to the hub, trying IPv6 addresses first and
+/// falling back to IPv4.
 ///
-/// A host whose IPv4 is private tries the hub's IPv4 addresses first. Its
-/// public IPv4 exists only on the NAT in front of it, and the hub, which knows
-/// no more than the address a connection arrives from, learns it only from a
-/// connection made over v4. A public v6 needs no such route: it sits on the
-/// interface and travels in the hello. Every other host keeps the resolver's
-/// order.
-async fn dial(host: &str, port: u16, prefer_v4: bool) -> Result<TcpStream> {
+/// Even when the host's IPv4 sits behind NAT, IPv6 is preferred so outbound
+/// connections use the node's stable IPv6 address rather than a dynamic NAT
+/// IPv4. If the host has a private IPv4, [`glimpse`] still probes `/api/agent/echo`
+/// over IPv4 in the background so the hub can record its IPv4 exit when allowed.
+async fn dial(host: &str, port: u16) -> Result<TcpStream> {
     let mut addrs: Vec<std::net::SocketAddr> =
         tokio::net::lookup_host((host, port)).await.with_context(|| format!("resolve {host}"))?.collect();
-    if prefer_v4 {
-        addrs.sort_by_key(|a| !a.is_ipv4());
-    }
+    addrs.sort_by_key(|a| !a.is_ipv6());
     // Each failure already names its address, the host as resolved.
     connect_first(&addrs).await.context("connect")
 }
@@ -946,24 +940,24 @@ mod tests {
         assert!(alone.is_err(), "the last address must not be cut off at the fallback");
     }
 
-    /// Where `localhost` resolves to ::1 before 127.0.0.1, only the preference
-    /// can land this connect on v4. Elsewhere -- no v6 loopback, or a resolver
-    /// ordering v4 first -- the preference is not observable and the test says
-    /// so rather than failing.
+    /// Where `localhost` resolves to both ::1 and 127.0.0.1, `dial` must
+    /// prefer IPv6 regardless of resolver order, while still dialing IPv4
+    /// literals as given.
     #[tokio::test]
-    async fn a_host_behind_nat_dials_the_hubs_v4_first() {
+    async fn dial_prefers_ipv6_over_ipv4() {
         let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = v4.local_addr().unwrap().port();
         let Ok(_v6) = std::net::TcpListener::bind(("::1", port)) else {
             return eprintln!("skipped: no IPv6 loopback");
         };
-        if !dial("localhost", port, false).await.unwrap().peer_addr().unwrap().is_ipv6() {
-            return eprintln!("skipped: the resolver lists 127.0.0.1 first");
+        let addrs: Vec<_> = tokio::net::lookup_host(("localhost", port)).await.unwrap().collect();
+        if !addrs.iter().any(|a| a.is_ipv6()) || !addrs.iter().any(|a| a.is_ipv4()) {
+            return eprintln!("skipped: localhost does not resolve to both IPv6 and IPv4");
         }
-        assert!(dial("localhost", port, true).await.unwrap().peer_addr().unwrap().is_ipv4());
+        assert!(dial("localhost", port).await.unwrap().peer_addr().unwrap().is_ipv6());
         assert!(
-            dial("::1", port, true).await.unwrap().peer_addr().unwrap().is_ipv6(),
-            "a literal is dialed as given"
+            dial("127.0.0.1", port).await.unwrap().peer_addr().unwrap().is_ipv4(),
+            "an IPv4 literal is dialed as given"
         );
     }
 
@@ -1073,7 +1067,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_dial_names_the_address_once() {
-        let line = causes(&dial("127.0.0.1", 1, false).await.unwrap_err());
+        let line = causes(&dial("127.0.0.1", 1).await.unwrap_err());
         assert!(line.starts_with("connect: 127.0.0.1:1: "), "{line}");
         assert_eq!(line.matches("127.0.0.1").count(), 1, "{line}");
     }
