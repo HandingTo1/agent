@@ -1,6 +1,7 @@
 //! monitor-agent: reports one Linux host to a monitor hub over WebSocket.
 
 mod collect;
+mod proxy;
 
 use std::time::Duration;
 
@@ -19,6 +20,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 
 use collect::{Collector, Facts};
+use proxy::ProxyConfig;
 
 struct Args {
     server: String,
@@ -28,6 +30,8 @@ struct Args {
     /// Permits plain HTTP to a hub reached at ip:port with no TLS in front.
     /// Off by default: the token would otherwise travel in the clear.
     insecure: bool,
+    /// Optional HTTP CONNECT or SOCKS5 proxy for the hub WebSocket session.
+    proxy: Option<ProxyConfig>,
 }
 
 fn usage() -> ! {
@@ -43,15 +47,25 @@ fn usage() -> ! {
                                 from what would be counted. Full names only.\n  \
            --insecure           Allow plain ws:// to a remote hub; the token\n                       \
                                 travels in the clear. Only for a hub reached\n                       \
-                                at ip:port with no TLS in front.\n",
+                                at ip:port with no TLS in front.\n  \
+           --proxy <url>        Proxy for hub WebSocket (http://, socks5://,\n                       \
+                                socks5h://). Probes still run directly.\n",
         env!("CARGO_PKG_VERSION")
     );
     std::process::exit(2)
 }
 
 fn parse_args() -> Result<Args> {
-    let (mut server, mut token, mut interval, mut iface, mut insecure) = (None, None, 1u64, None, false);
-    let mut it = std::env::args().skip(1);
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I>(args: I) -> Result<Args>
+where
+    I: IntoIterator<Item = String>,
+{
+    let (mut server, mut token, mut interval, mut iface, mut insecure, mut proxy) =
+        (None, None, 1u64, None, false, None);
+    let mut it = args.into_iter();
     while let Some(arg) = it.next() {
         let mut value = || it.next().unwrap_or_else(|| usage());
         match arg.as_str() {
@@ -60,6 +74,7 @@ fn parse_args() -> Result<Args> {
             "--interval" => interval = value().parse().unwrap_or_else(|_| usage()),
             "--iface" => iface = Some(value()),
             "--insecure" => insecure = true,
+            "--proxy" => proxy = Some(value()),
             "-h" | "--help" => usage(),
             other => bail!("unknown argument: {other}"),
         }
@@ -68,7 +83,16 @@ fn parse_args() -> Result<Args> {
     let token = token.or_else(|| std::env::var("MONITOR_TOKEN").ok()).unwrap_or_else(|| usage());
     let iface = iface.or_else(|| std::env::var("MONITOR_IFACE").ok()).unwrap_or_default();
     let ifaces = collect::Ifaces::parse(&iface).map_err(anyhow::Error::msg)?;
-    Ok(Args { server, token, interval: interval.clamp(1, 3600), ifaces, insecure })
+    let proxy_raw = proxy
+        .or_else(|| {
+            ["MONITOR_PROXY", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+                .iter()
+                .find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()))
+        })
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    let proxy = proxy_raw.as_deref().map(ProxyConfig::parse).transpose()?;
+    Ok(Args { server, token, interval: interval.clamp(1, 3600), ifaces, insecure, proxy })
 }
 
 /// `https://host/path` -> `wss://host/path/api/agent/ws`. The token travels in
@@ -271,6 +295,9 @@ async fn main() -> Result<()> {
         "counting traffic on: {}",
         if counted.is_empty() { "none".to_owned() } else { counted.join(" ") }
     );
+    if let Some(proxy) = &args.proxy {
+        eprintln!("using proxy: {}", proxy.display_safe());
+    }
     let mut wait = 0u64;
 
     loop {
@@ -279,7 +306,10 @@ async fn main() -> Result<()> {
         // that ran. `None` means never connected, which keeps the backoff
         // doubling.
         let mut connected = None;
-        if let Err(e) = session(&url, &args.token, &mut collector, args.interval, &mut connected).await {
+        if let Err(e) =
+            session(&url, &args.token, args.proxy.as_ref(), &mut collector, args.interval, &mut connected)
+                .await
+        {
             eprintln!("session ended: {}", causes(&e));
         }
         wait = reconnect_wait(wait, connected.map_or(Duration::ZERO, |t: Instant| t.elapsed()));
@@ -355,6 +385,7 @@ const FACTS_RECHECK: Duration = Duration::from_secs(60);
 async fn session(
     url: &str,
     token: &str,
+    proxy: Option<&ProxyConfig>,
     collector: &mut Collector,
     interval: u64,
     connected: &mut Option<Instant>,
@@ -376,20 +407,34 @@ async fn session(
     let mut facts = collector.facts();
     let behind_nat = facts.ipv4.parse().is_ok_and(|ip| !collect::is_public(ip));
     let connect = async {
-        let stream = dial(&host, port, behind_nat).await?;
-        let peer = stream.peer_addr()?;
+        let (stream, peer_label) = match proxy {
+            Some(proxy_cfg) => {
+                let stream = proxy::dial_via_proxy(proxy_cfg, &host, port).await?;
+                (stream, format!("{host}:{port} via {}", proxy_cfg.display_safe()))
+            }
+            None => {
+                let stream = dial(&host, port, behind_nat).await?;
+                let peer = stream.peer_addr()?;
+                (stream, peer.to_string())
+            }
+        };
+        let peer_v6 = stream.peer_addr().is_ok_and(|a| a.is_ipv6());
         let (ws, _) = tokio_tungstenite::client_async_tls_with_config(request, stream, Some(config), None)
             .await
             .context("handshake")?;
-        anyhow::Ok((ws, peer))
+        anyhow::Ok((ws, peer_label, peer_v6))
     };
-    let (mut ws, peer) = tokio::time::timeout(CONNECT_DEADLINE, connect)
+    let (mut ws, peer_label, peer_v6) = tokio::time::timeout(CONNECT_DEADLINE, connect)
         .await
         .map_err(|_| anyhow!("no connection after {}s", CONNECT_DEADLINE.as_secs()))??;
-    eprintln!("connected to {peer}");
+    eprintln!("connected to {peer_label}");
     *connected = Some(Instant::now());
+    let use_proxy = proxy.is_some();
     let glimpse_from = |facts: &Facts| {
-        if let Some(v6) = glimpse_family(peer.is_ipv6(), &facts.ipv4, &facts.ipv6) {
+        if use_proxy {
+            return;
+        }
+        if let Some(v6) = glimpse_family(peer_v6, &facts.ipv4, &facts.ipv6) {
             tokio::spawn(glimpse(url.to_owned(), token.to_owned(), host.clone(), port, v6));
         }
     };
@@ -1120,5 +1165,30 @@ mod tests {
         let mut first = report(5);
         twice.omit_unchanged(&mut first);
         assert_eq!(first, report(5), "a field named twice still goes out when it is new");
+    }
+
+    #[test]
+    fn proxy_option_parses_and_allows_clearing() {
+        let parsed = parse_args_from([
+            "--server".into(),
+            "https://hub.example.com".into(),
+            "--token".into(),
+            "secret".into(),
+            "--proxy".into(),
+            "socks5h://127.0.0.1:7890".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.proxy.unwrap().display_safe(), "socks5h://127.0.0.1:7890");
+
+        let cleared = parse_args_from([
+            "--server".into(),
+            "https://hub.example.com".into(),
+            "--token".into(),
+            "secret".into(),
+            "--proxy".into(),
+            "".into(),
+        ])
+        .unwrap();
+        assert!(cleared.proxy.is_none());
     }
 }
